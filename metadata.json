@@ -1,0 +1,6 @@
+{
+  "name": "ApexCandle AI — Forex & OTC Next Candle Scanner",
+  "description": "Live Forex, Binary Options, and OTC candlestick scanner with multi-timeframe technical analysis, calibrated machine-learning next-candle prediction, and chronological out-of-sample backtesting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
