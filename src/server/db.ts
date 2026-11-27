@@ -136,12 +136,17 @@ const DEFAULT_SETTINGS: AppSettings = {
 export function getSettings(): AppSettings {
   const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
   const map = new Map(rows.map((r) => [r.key, r.value]));
+  const autoDefaultForexProvider: AppSettings['forexProvider'] = process.env.TWELVE_DATA_API_KEY?.trim()
+    ? 'twelvedata'
+    : process.env.FINNHUB_API_KEY?.trim()
+      ? 'finnhub'
+      : DEFAULT_SETTINGS.forexProvider;
   return {
     minConfidenceThreshold: Number(map.get('minConfidenceThreshold') ?? DEFAULT_SETTINGS.minConfidenceThreshold),
     payoutPct: Number(map.get('payoutPct') ?? DEFAULT_SETTINGS.payoutPct),
     mtfEnabled: (map.get('mtfEnabled') ?? String(DEFAULT_SETTINGS.mtfEnabled)) === 'true',
     modelType: (map.get('modelType') as ModelType) ?? DEFAULT_SETTINGS.modelType,
-    forexProvider: (map.get('forexProvider') as AppSettings['forexProvider']) ?? DEFAULT_SETTINGS.forexProvider,
+    forexProvider: (map.get('forexProvider') as AppSettings['forexProvider']) ?? autoDefaultForexProvider,
     otcProvider: (map.get('otcProvider') as AppSettings['otcProvider']) ?? DEFAULT_SETTINGS.otcProvider,
     autoRefreshSec: Number(map.get('autoRefreshSec') ?? DEFAULT_SETTINGS.autoRefreshSec),
   };

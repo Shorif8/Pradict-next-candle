@@ -124,30 +124,82 @@ function determineForexMarketStatus(candles: Candle[], tfSeconds: number): {
   };
 }
 
-async function fetchKraken1mCandles(krakenPair: string): Promise<Candle[]> {
-  try {
-    const resp = await fetch(
-      `https://api.kraken.com/0/public/OHLC?pair=${encodeURIComponent(krakenPair)}&interval=1`,
-      { signal: AbortSignal.timeout(6000) }
-    );
-    if (!resp.ok) return [];
-    const json = (await resp.json()) as {
-      error?: string[];
-      result?: Record<string, Array<[number, string, string, string, string, string, string, number]>>;
-    };
-    if (json.error?.length || !json.result) return [];
-    const key = Object.keys(json.result).find((k) => k !== 'last');
-    if (!key) return [];
-    const rows = json.result[key];
-    if (!Array.isArray(rows)) return [];
-    return rows.map((r) => ({
+const FEED_CACHE_TTL_MS: Record<Timeframe, number> = {
+  '1m': 14_000,
+  '3m': 25_000,
+  '5m': 50_000,
+  '15m': 110_000,
+};
+
+const feedCache = new Map<string, { expiresAt: number; result: MarketFeedResult }>();
+const inFlightFetches = new Map<string, Promise<MarketFeedResult>>();
+const providerCooldownUntil = new Map<string, number>();
+
+function isRateLimitError(msg: string): boolean {
+  const m = msg.toLowerCase();
+  return m.includes('429') || m.includes('rate limit') || m.includes('credits') || m.includes('too many');
+}
+
+function isProviderCoolingDown(provider: string): boolean {
+  const until = providerCooldownUntil.get(provider) ?? 0;
+  return Date.now() < until;
+}
+
+function setProviderCooldown(provider: string, seconds = 65): void {
+  providerCooldownUntil.set(provider, Date.now() + seconds * 1000);
+}
+
+async function fetchKrakenCandles(krakenPair: string, timeframe: Timeframe): Promise<{
+  candles: Candle[];
+  currentPrice: number | null;
+  volumeAvailable: boolean;
+}> {
+  const interval = timeframe === '15m' ? 15 : timeframe === '5m' ? 5 : 1;
+  const resp = await fetch(
+    `https://api.kraken.com/0/public/OHLC?pair=${encodeURIComponent(krakenPair)}&interval=${interval}`,
+    { signal: AbortSignal.timeout(7000) }
+  );
+  if (!resp.ok) {
+    throw new Error(`Kraken returned HTTP ${resp.status}`);
+  }
+  const json = (await resp.json()) as {
+    error?: string[];
+    result?: Record<string, Array<[number, string, string, string, string, string, string, number]>>;
+  };
+  if (json.error?.length || !json.result) {
+    throw new Error(json.error?.join(', ') || `Kraken returned empty result for ${krakenPair}`);
+  }
+  const key = Object.keys(json.result).find((k) => k !== 'last');
+  if (!key) throw new Error(`Kraken pair ${krakenPair} not found`);
+  const rows = json.result[key];
+  if (!Array.isArray(rows) || !rows.length) {
+    throw new Error(`Kraken returned 0 candles for ${krakenPair}`);
+  }
+  let nonZeroVol = 0;
+  const parsed = rows.map((r) => {
+    const vol = Number(r[6] ?? 0);
+    if (vol > 0) nonZeroVol++;
+    return {
       time: Number(r[0]),
       open: Number(r[1]),
       high: Number(r[2]),
       low: Number(r[3]),
       close: Number(r[4]),
-      volume: Number(r[6] ?? 0),
-    }));
+      volume: vol,
+    };
+  });
+  const candles = aggregateCandles(parsed, TIMEFRAME_SECONDS[timeframe]);
+  return {
+    candles,
+    currentPrice: candles.length ? candles[candles.length - 1].close : null,
+    volumeAvailable: nonZeroVol > 5,
+  };
+}
+
+async function fetchKraken1mCandles(krakenPair: string): Promise<Candle[]> {
+  try {
+    const res = await fetchKrakenCandles(krakenPair, '1m');
+    return res.candles;
   } catch {
     return [];
   }
@@ -157,6 +209,8 @@ const KRAKEN_PAIR_MAP: Record<string, string> = {
   'EURUSD=X': 'EURUSD',
   'GBPUSD=X': 'GBPUSD',
   'USDCAD=X': 'USDCAD',
+  'AUDUSD=X': 'AUDUSD',
+  'USDCHF=X': 'USDCHF',
 };
 
 async function fetchYahooCandles(yahooSymbol: string, timeframe: Timeframe): Promise<{
@@ -611,51 +665,125 @@ export async function fetchMarketFeed(params: {
     };
   }
 
-  // FOREX Market Feed
-  const provider = params.forexProvider ?? settings.forexProvider;
-  try {
-    let fetched: { candles: Candle[]; currentPrice: number | null; volumeAvailable: boolean };
-    let providerName: string;
+  // FOREX Market Feed with TTL cache, request coalescing, and automatic failover
+  const primaryProvider = params.forexProvider ?? settings.forexProvider;
+  const cacheKey = `FOREX:${params.symbol}:${params.timeframe}:${primaryProvider}`;
+  const cached = feedCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.result;
+  }
 
-    if (provider === 'twelvedata') {
-      const sym = asset.providerSymbol.twelvedata;
-      if (!sym) throw new Error(`${params.symbol} not mapped for Twelve Data`);
-      fetched = await fetchTwelveDataCandles(sym, params.timeframe);
-      providerName = 'Twelve Data';
-    } else if (provider === 'finnhub') {
-      const sym = asset.providerSymbol.finnhub;
-      if (!sym) throw new Error(`${params.symbol} not mapped for Finnhub`);
-      fetched = await fetchFinnhubCandles(sym, params.timeframe);
-      providerName = 'Finnhub';
-    } else {
-      const sym = asset.providerSymbol.yahoo;
-      if (!sym) throw new Error(`${params.symbol} not mapped for Yahoo Finance`);
-      fetched = await fetchYahooCandles(sym, params.timeframe);
-      providerName = params.symbol === 'XAU/USD' ? 'Yahoo Finance (GC=F Gold Proxy)' : 'Yahoo Finance';
+  const existingFlight = inFlightFetches.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const task = (async (): Promise<MarketFeedResult> => {
+    const candidates: Array<'twelvedata' | 'finnhub' | 'yahoo' | 'kraken'> = [];
+    const addCandidate = (p: 'twelvedata' | 'finnhub' | 'yahoo' | 'kraken') => {
+      if (!candidates.includes(p)) candidates.push(p);
+    };
+
+    addCandidate(primaryProvider);
+    if (process.env.TWELVE_DATA_API_KEY?.trim()) addCandidate('twelvedata');
+    if (process.env.FINNHUB_API_KEY?.trim()) addCandidate('finnhub');
+    addCandidate('yahoo');
+    if (asset.providerSymbol.yahoo && KRAKEN_PAIR_MAP[asset.providerSymbol.yahoo]) {
+      addCandidate('kraken');
     }
 
-    upsertCandles(params.symbol, 'FOREX', params.timeframe, fetched.candles, provider);
-    const stored = getStoredCandles(params.symbol, 'FOREX', params.timeframe, 4000);
-    const tfSec = TIMEFRAME_SECONDS[params.timeframe];
-    const status = determineForexMarketStatus(stored, tfSec);
+    const errors: string[] = [];
+
+    for (const candidate of candidates) {
+      if (isProviderCoolingDown(candidate)) {
+        errors.push(`${candidate}: cooling down after rate limit`);
+        continue;
+      }
+      if (candidate === 'twelvedata' && !process.env.TWELVE_DATA_API_KEY?.trim()) continue;
+      if (candidate === 'finnhub' && !process.env.FINNHUB_API_KEY?.trim()) continue;
+
+      try {
+        let fetched: { candles: Candle[]; currentPrice: number | null; volumeAvailable: boolean };
+        let providerName: string;
+
+        if (candidate === 'twelvedata') {
+          const sym = asset.providerSymbol.twelvedata;
+          if (!sym) continue;
+          fetched = await fetchTwelveDataCandles(sym, params.timeframe);
+          providerName = 'Twelve Data';
+        } else if (candidate === 'finnhub') {
+          const sym = asset.providerSymbol.finnhub;
+          if (!sym) continue;
+          fetched = await fetchFinnhubCandles(sym, params.timeframe);
+          providerName = 'Finnhub';
+        } else if (candidate === 'kraken') {
+          const krakenPair = asset.providerSymbol.yahoo ? KRAKEN_PAIR_MAP[asset.providerSymbol.yahoo] : undefined;
+          if (!krakenPair) continue;
+          fetched = await fetchKrakenCandles(krakenPair, params.timeframe);
+          providerName = 'Kraken Spot FX';
+        } else {
+          const sym = asset.providerSymbol.yahoo;
+          if (!sym) continue;
+          fetched = await fetchYahooCandles(sym, params.timeframe);
+          providerName = params.symbol === 'XAU/USD' ? 'Yahoo Finance (GC=F Gold Proxy)' : 'Yahoo Finance';
+        }
+
+        upsertCandles(params.symbol, 'FOREX', params.timeframe, fetched.candles, candidate);
+        const stored = getStoredCandles(params.symbol, 'FOREX', params.timeframe, 4000);
+        const tfSec = TIMEFRAME_SECONDS[params.timeframe];
+        const status = determineForexMarketStatus(stored, tfSec);
+
+        const result: MarketFeedResult = {
+          available: true,
+          provider: candidate === primaryProvider ? providerName : `${providerName} (Failover)`,
+          marketStatus: status.marketStatus,
+          statusMessage: status.statusMessage,
+          symbol: params.symbol,
+          marketType: 'FOREX',
+          timeframe: params.timeframe,
+          currentPrice: fetched.currentPrice ?? stored[stored.length - 1]?.close ?? null,
+          volumeAvailable: fetched.volumeAvailable,
+          candles: stored,
+          lastUpdated: Date.now(),
+        };
+
+        feedCache.set(cacheKey, {
+          expiresAt: Date.now() + FEED_CACHE_TTL_MS[params.timeframe],
+          result,
+        });
+        return result;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`${candidate}: ${msg}`);
+        if (isRateLimitError(msg)) {
+          setProviderCooldown(candidate, 65);
+        }
+      }
+    }
+
+    // If all upstream feeds are temporarily rate-limited, serve stored real SQLite history if available
+    const storedFallback = getStoredCandles(params.symbol, 'FOREX', params.timeframe, 4000);
+    if (storedFallback.length >= 60) {
+      const result: MarketFeedResult = {
+        available: true,
+        provider: 'Local Cached History',
+        marketStatus: 'DELAYED',
+        statusMessage: 'Upstream feed rate-limited — showing cached real candles during cooldown',
+        symbol: params.symbol,
+        marketType: 'FOREX',
+        timeframe: params.timeframe,
+        currentPrice: storedFallback[storedFallback.length - 1].close,
+        volumeAvailable: storedFallback.some((c) => c.volume > 0),
+        candles: storedFallback,
+        lastUpdated: Date.now(),
+      };
+      feedCache.set(cacheKey, { expiresAt: Date.now() + 12_000, result });
+      return result;
+    }
 
     return {
-      available: true,
-      provider: providerName,
-      marketStatus: status.marketStatus,
-      statusMessage: status.statusMessage,
-      symbol: params.symbol,
-      marketType: 'FOREX',
-      timeframe: params.timeframe,
-      currentPrice: fetched.currentPrice ?? stored[stored.length - 1]?.close ?? null,
-      volumeAvailable: fetched.volumeAvailable,
-      candles: stored,
-      lastUpdated: Date.now(),
-    };
-  } catch (err) {
-    return {
       available: false,
-      provider,
+      provider: primaryProvider,
       marketStatus: 'UNAVAILABLE',
       statusMessage: 'External Forex feed error',
       symbol: params.symbol,
@@ -664,8 +792,15 @@ export async function fetchMarketFeed(params: {
       currentPrice: null,
       volumeAvailable: false,
       candles: [],
-      error: err instanceof Error ? err.message : 'Failed to fetch live Forex candles.',
+      error: errors[0] || 'Failed to fetch live Forex candles.',
       lastUpdated: Date.now(),
     };
+  })();
+
+  inFlightFetches.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightFetches.delete(cacheKey);
   }
 }

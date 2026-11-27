@@ -445,7 +445,9 @@ export default function App() {
                     </div>
                     <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Strict policy: Regular Forex market prices are never substituted for broker-specific OTC candles.
+                        {feed.marketType === 'OTC'
+                          ? 'Strict policy: Regular Forex market prices are never substituted for broker-specific OTC candles.'
+                          : 'Tip: Select Twelve Data or Finnhub in Settings if public Yahoo Finance rate limits occur on shared servers.'}
                       </p>
                       <button
                         type="button"

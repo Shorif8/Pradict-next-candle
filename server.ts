@@ -109,12 +109,52 @@ async function startServer() {
 
       const settings = getSettings();
 
-      // Fetch primary timeframe + MTF timeframes (derive 3m from 1m when possible)
-      const [feed1m, feed5m, feed15m] = await Promise.all([
-        fetchMarketFeed({ symbol, marketType, timeframe: '1m' }),
-        fetchMarketFeed({ symbol, marketType, timeframe: '5m' }),
-        fetchMarketFeed({ symbol, marketType, timeframe: '15m' }),
+      // Fetch primary timeframe + MTF timeframes (only fetch 5m/15m when needed; 3m derives from 1m)
+      const need1m = timeframe === '1m' || timeframe === '3m' || settings.mtfEnabled;
+      const need5m = timeframe === '5m' || settings.mtfEnabled;
+      const need15m = timeframe === '15m' || settings.mtfEnabled;
+
+      const emptyFeed = (tf: Timeframe): MarketFeedResult => ({
+        available: false,
+        provider: 'none',
+        marketStatus: 'UNAVAILABLE',
+        statusMessage: 'Not requested',
+        symbol,
+        marketType,
+        timeframe: tf,
+        currentPrice: null,
+        volumeAvailable: false,
+        candles: [],
+        lastUpdated: Date.now(),
+      });
+
+      const [feed1m, rawFeed5m, rawFeed15m] = await Promise.all([
+        need1m ? fetchMarketFeed({ symbol, marketType, timeframe: '1m' }) : Promise.resolve(emptyFeed('1m')),
+        need5m ? fetchMarketFeed({ symbol, marketType, timeframe: '5m' }) : Promise.resolve(emptyFeed('5m')),
+        need15m ? fetchMarketFeed({ symbol, marketType, timeframe: '15m' }) : Promise.resolve(emptyFeed('15m')),
       ]);
+
+      let feed5m = rawFeed5m;
+      if (!feed5m.available && feed1m.available && feed1m.candles.length >= 200) {
+        const agg5 = aggregateCandles(feed1m.candles, TIMEFRAME_SECONDS['5m']);
+        feed5m = {
+          ...feed1m,
+          timeframe: '5m',
+          candles: agg5,
+          currentPrice: agg5.length ? agg5[agg5.length - 1].close : feed1m.currentPrice,
+        };
+      }
+
+      let feed15m = rawFeed15m;
+      if (!feed15m.available && feed1m.available && feed1m.candles.length >= 600) {
+        const agg15 = aggregateCandles(feed1m.candles, TIMEFRAME_SECONDS['15m']);
+        feed15m = {
+          ...feed1m,
+          timeframe: '15m',
+          candles: agg15,
+          currentPrice: agg15.length ? agg15[agg15.length - 1].close : feed1m.currentPrice,
+        };
+      }
 
       let primaryFeed: MarketFeedResult;
       let candles3m: Candle[] = [];
